@@ -98,6 +98,12 @@ class Organization(db.Model):
     jour_debut = db.Column(db.Integer, default=4, nullable=False)  # 4 = vendredi (lundi=0)
     reminder_template = db.Column(db.Text, default=DEFAULT_REMINDER_TEMPLATE)
 
+    # "Kamil" : nombre de Corans complets lus par le groupe, commun à tous
+    # les membres de cette amicale. kamil_last_increment = dernier vendredi
+    # déjà pris en compte (date, pas un numéro de semaine).
+    kamil_count = db.Column(db.Integer, default=0, nullable=False)
+    kamil_last_increment = db.Column(db.Date, nullable=True)
+
     members = db.relationship("Member", backref="organization", lazy=True)
     cycles = db.relationship("Cycle", backref="organization", lazy=True)
 

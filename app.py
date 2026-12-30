@@ -14,9 +14,9 @@ from database import db
 from models import (Assignment, Confirmation, Cycle, DEFAULT_REMINDER_TEMPLATE, Member,
                      MemberDocument, Organization, PREVIOUS_DEFAULT_REMINDER_TEMPLATE,
                      Reminder, StatusSignal, normalize_whatsapp)
-from services import cycle_service, reminder_service, statistics_service
-from services.assignment_service import (create_assignment, get_assignment_for_member,
-                                          get_juz_options, update_assignment)
+from services import cycle_service, kamil_service, reminder_service, statistics_service
+from services.assignment_service import (create_assignment, get_assignments_for_member,
+                                          get_juz_options, remove_assignment, update_assignment)
 
 MOIS_FR = {
     1: "janvier", 2: "février", 3: "mars", 4: "avril", 5: "mai", 6: "juin",
@@ -99,6 +99,25 @@ def _migrate_reminder_templates():
         db.session.commit()
 
 
+def _migrate_kamil_columns():
+    """Ajoute les colonnes kamil_count / kamil_last_increment à la table
+    organizations si elles n'existent pas encore (installations antérieures
+    à la fonctionnalité Kamil). Ne fait rien sur une base neuve, où
+    db.create_all() les a déjà créées avec le bon schéma."""
+    inspector = db.inspect(db.engine)
+    if "organizations" not in inspector.get_table_names():
+        return
+
+    colonnes = [c["name"] for c in inspector.get_columns("organizations")]
+    if "kamil_count" in colonnes:
+        return
+
+    with db.engine.connect() as conn:
+        conn.execute(db.text("ALTER TABLE organizations ADD COLUMN kamil_count INTEGER DEFAULT 0"))
+        conn.execute(db.text("ALTER TABLE organizations ADD COLUMN kamil_last_increment DATE"))
+        conn.commit()
+
+
 def _seed_manager_from_env(app):
     """Crée le compte gérant par défaut (et son amicale par défaut si besoin)
     à partir des variables d'environnement SEED_MANAGER_*, uniquement si ce
@@ -161,6 +180,7 @@ def create_app():
     with app.app_context():
         db.create_all()
         _migrate_to_organizations(app)
+        _migrate_kamil_columns()
         _migrate_reminder_templates()
         _seed_manager_from_env(app)
 
@@ -271,75 +291,59 @@ def create_app():
     @app.route("/membre")
     @login_required
     def member_dashboard():
+        kamil_service.check_kamil_increment(current_user.organization)
         cycle = cycle_service.get_or_create_current_cycle(current_user.organization, current_user.id)
-        assignment = None
-        confirmation = None
-        signal = None
+        lignes = []
         if cycle:
-            assignment = get_assignment_for_member(cycle.id, current_user.id)
-            if assignment:
-                confirmation = Confirmation.query.filter_by(
-                    assignment_id=assignment.id
-                ).first()
-                signal = StatusSignal.query.filter_by(
-                    cycle_id=cycle.id, member_id=current_user.id
-                ).first()
+            for assignment in get_assignments_for_member(cycle.id, current_user.id):
+                confirmation = Confirmation.query.filter_by(assignment_id=assignment.id).first()
+                signal = StatusSignal.query.filter_by(assignment_id=assignment.id).first()
+                lignes.append({
+                    "assignment": assignment, "confirmation": confirmation, "signal": signal,
+                })
 
         return render_template(
             "member_dashboard.html",
             config=Config,
             cycle=cycle,
-            assignment=assignment,
-            confirmation=confirmation,
-            signal=signal,
+            lignes=lignes,
+            kamil_count=current_user.organization.kamil_count,
         )
 
-    @app.route("/membre/pas-termine", methods=["POST"])
+    @app.route("/membre/pas-termine/<int:assignment_id>", methods=["POST"])
     @login_required
-    def member_not_done():
-        cycle = cycle_service.get_or_create_current_cycle(current_user.organization, current_user.id)
-        if not cycle:
-            flash("Aucun cycle actif pour le moment.", "error")
-            return redirect(url_for("member_dashboard"))
-
-        assignment = get_assignment_for_member(cycle.id, current_user.id)
-        if not assignment:
-            flash("Vous n'avez pas d'attribution pour ce cycle.", "error")
-            return redirect(url_for("member_dashboard"))
+    def member_not_done(assignment_id):
+        assignment = Assignment.query.filter_by(
+            id=assignment_id, member_id=current_user.id
+        ).first_or_404()
 
         if Confirmation.query.filter_by(assignment_id=assignment.id).first():
-            flash("Votre lecture est déjà confirmée.", "info")
+            flash("Cette lecture est déjà confirmée.", "info")
             return redirect(url_for("member_dashboard"))
 
-        existant = StatusSignal.query.filter_by(
-            cycle_id=cycle.id, member_id=current_user.id
-        ).first()
+        existant = StatusSignal.query.filter_by(assignment_id=assignment.id).first()
         if existant:
             existant.date_signal = datetime.utcnow()
         else:
             db.session.add(StatusSignal(
-                cycle_id=cycle.id, member_id=current_user.id, assignment_id=assignment.id,
+                cycle_id=assignment.cycle_id, member_id=current_user.id,
+                assignment_id=assignment.id,
             ))
         db.session.commit()
         flash("C'est noté, merci de nous avoir prévenus 🤲", "info")
         return redirect(url_for("member_dashboard"))
 
-    @app.route("/membre/confirmer", methods=["POST"])
+    @app.route("/membre/confirmer/<int:assignment_id>", methods=["POST"])
     @login_required
-    def member_confirm():
-        cycle = cycle_service.get_or_create_current_cycle(current_user.organization, current_user.id)
-        if not cycle:
-            flash("Aucun cycle actif pour le moment.", "error")
-            return redirect(url_for("member_dashboard"))
-
-        assignment = get_assignment_for_member(cycle.id, current_user.id)
-        if not assignment:
-            flash("Vous n'avez pas d'attribution pour ce cycle.", "error")
-            return redirect(url_for("member_dashboard"))
+    def member_confirm(assignment_id):
+        assignment = Assignment.query.filter_by(
+            id=assignment_id, member_id=current_user.id
+        ).first_or_404()
+        cycle = Cycle.query.get(assignment.cycle_id)
 
         deja = Confirmation.query.filter_by(assignment_id=assignment.id).first()
         if deja:
-            flash("Votre lecture est déjà confirmée.", "info")
+            flash("Cette lecture est déjà confirmée.", "info")
             return redirect(url_for("member_dashboard"))
 
         apres_rappel = reminder_service.member_has_been_reminded(cycle.id, current_user.id)
@@ -400,6 +404,7 @@ def create_app():
     @login_required
     def manager_dashboard():
         manager_required()
+        kamil_service.check_kamil_increment(current_user.organization)
         cycle = cycle_service.get_or_create_current_cycle(current_user.organization, current_user.id)
         progress = statistics_service.get_cycle_progress(cycle, Config.TOTAL_HIZB) if cycle else None
         actions = statistics_service.get_dashboard_actions(cycle) if cycle else []
@@ -415,7 +420,30 @@ def create_app():
             erreurs=erreurs,
             settings=current_user.organization,
             sans_hizb=sans_hizb,
+            kamil_count=current_user.organization.kamil_count,
         )
+
+    @app.route("/gerant/kamil/modifier", methods=["POST"])
+    @login_required
+    def modifier_kamil():
+        manager_required()
+        valeur = request.form.get("kamil_count", "").strip()
+        try:
+            nouvelle_valeur = int(valeur)
+            if nouvelle_valeur < 0:
+                raise ValueError
+        except ValueError:
+            flash("La valeur doit être un nombre entier positif ou nul.", "error")
+            return redirect(url_for("manager_dashboard"))
+
+        # Modification manuelle uniquement : kamil_last_increment n'est
+        # jamais touché ici, pour ne pas perturber le rattrapage automatique.
+        current_user.organization.kamil_count = nouvelle_valeur
+        cycle_service.log_action(current_user.id, "modification_kamil",
+                                  f"Compteur Kamil modifié manuellement à {nouvelle_valeur}.")
+        db.session.commit()
+        flash("Compteur de Corans complets mis à jour.", "success")
+        return redirect(url_for("manager_dashboard"))
 
     @app.route("/gerant/cycles/nouveau", methods=["GET", "POST"])
     @login_required
@@ -444,8 +472,41 @@ def create_app():
             flash("Aucun cycle actif à reconduire. Crée d'abord une semaine.", "error")
             return redirect(url_for("manager_dashboard"))
 
-        cycle_service.create_next_cycle_same_group(current_user.organization, actuel, current_user.id)
+        try:
+            cycle_service.create_next_cycle_same_group(current_user.organization, actuel, current_user.id)
+        except ValueError as e:
+            flash(str(e), "error")
+            return redirect(url_for("manager_dashboard"))
         flash("Nouveau cycle lancé avec le même groupe et les mêmes أجزاء.", "success")
+        return redirect(url_for("manager_dashboard"))
+
+    @app.route("/gerant/cycles/reprendre-attributions", methods=["POST"])
+    @login_required
+    def reprendre_attributions():
+        manager_required()
+        actuel = cycle_service.get_active_cycle(current_user.organization_id)
+        if not actuel:
+            flash("Aucun cycle actif. Crée d'abord une semaine.", "error")
+            return redirect(url_for("manager_dashboard"))
+
+        resultat = cycle_service.reprendre_attributions_precedentes(actuel, current_user.id)
+
+        if "erreur" in resultat:
+            flash(resultat["erreur"], "error")
+            return redirect(url_for("manager_dashboard"))
+
+        message = f"{resultat['attribues']} جزء repris de la semaine précédente."
+        if resultat["deja_attribues"]:
+            message += f" {resultat['deja_attribues']} membre(s) avaient déjà un جزء cette semaine (non modifiés)."
+        flash(message, "success" if resultat["attribues"] else "info")
+
+        if resultat["ignores_deja_pris"]:
+            details = ", ".join(
+                f"{i['membre']} (جزء {i['juz']} déjà pris par quelqu'un d'autre)"
+                for i in resultat["ignores_deja_pris"]
+            )
+            flash(f"⚠️ Non repris, conflit détecté : {details}", "error")
+
         return redirect(url_for("manager_dashboard"))
 
     @app.route("/gerant/cycles/<int:cycle_id>/supprimer", methods=["POST"])
@@ -526,27 +587,45 @@ def create_app():
             flash("Aucun cycle actif pour le moment.", "error")
             return redirect(url_for("member_detail", member_id=member_id))
 
-        assignment = get_assignment_for_member(cycle.id, member_id)
-
+        # Ajoute toujours un جزء SUPPLEMENTAIRE : un membre peut en avoir
+        # autant que le gerant le souhaite, ses جزء deja attribues ne sont
+        # jamais touches ici.
         if request.method == "POST":
             try:
                 juz_numero = int(request.form["juz_numero"])
-                if assignment:
-                    update_assignment(assignment, juz_numero, current_user.id,
-                                       total_hizb=Config.TOTAL_HIZB)
-                    flash("جزء modifié.", "success")
-                else:
-                    create_assignment(cycle.id, member_id, juz_numero,
-                                       current_user.id, total_hizb=Config.TOTAL_HIZB)
-                    flash("جزء attribué avec succès.", "success")
+                create_assignment(cycle.id, member_id, juz_numero,
+                                   current_user.id, total_hizb=Config.TOTAL_HIZB)
+                flash("جزء attribué avec succès.", "success")
                 return redirect(url_for("member_detail", member_id=member_id))
             except ValueError as e:
                 flash(str(e), "error")
 
+        options = get_juz_options(cycle.id, total_hizb=Config.TOTAL_HIZB)
+        return render_template(
+            "assign_hizb.html", config=Config, membre=membre, cycle=cycle,
+            assignment=None, options=options,
+        )
+
+    @app.route("/gerant/attribution/<int:assignment_id>/modifier", methods=["GET", "POST"])
+    @login_required
+    def edit_assignment(assignment_id):
+        manager_required()
+        assignment = Assignment.query.get_or_404(assignment_id)
+        membre = get_member_or_404(assignment.member_id)  # verifie aussi l'isolation amicale
+        cycle = Cycle.query.get(assignment.cycle_id)
+
+        if request.method == "POST":
+            try:
+                juz_numero = int(request.form["juz_numero"])
+                update_assignment(assignment, juz_numero, current_user.id,
+                                   total_hizb=Config.TOTAL_HIZB)
+                flash("جزء modifié.", "success")
+                return redirect(url_for("member_detail", member_id=membre.id))
+            except ValueError as e:
+                flash(str(e), "error")
+
         options = get_juz_options(
-            cycle.id,
-            exclure_assignment_id=assignment.id if assignment else None,
-            total_hizb=Config.TOTAL_HIZB,
+            cycle.id, exclure_assignment_id=assignment.id, total_hizb=Config.TOTAL_HIZB,
         )
         return render_template(
             "assign_hizb.html", config=Config, membre=membre, cycle=cycle,
@@ -559,14 +638,19 @@ def create_app():
         manager_required()
         membre = get_member_or_404(member_id)
         cycle = cycle_service.get_or_create_current_cycle(current_user.organization, current_user.id)
-        assignment = get_assignment_for_member(cycle.id, member_id) if cycle else None
-        statut = statistics_service.get_member_status(cycle, membre) if cycle else "n/a"
+        lignes_juz = []
+        if cycle:
+            for a in get_assignments_for_member(cycle.id, member_id):
+                lignes_juz.append({
+                    "assignment": a,
+                    "statut": statistics_service.get_assignment_status(cycle, a),
+                })
         documents = MemberDocument.query.filter_by(member_id=member_id).order_by(
             MemberDocument.date_ajout.desc()
         ).all()
         return render_template(
             "member_detail.html", config=Config, membre=membre, cycle=cycle,
-            assignment=assignment, statut=statut, documents=documents,
+            lignes_juz=lignes_juz, documents=documents,
         )
 
     @app.route("/gerant/membres/<int:member_id>/documents/ajouter", methods=["POST"])
@@ -599,27 +683,15 @@ def create_app():
         flash("Document supprimé.", "success")
         return redirect(url_for("member_detail", member_id=member_id))
 
-    @app.route("/gerant/membres/<int:member_id>/retirer-juz", methods=["POST"])
+    @app.route("/gerant/attribution/<int:assignment_id>/retirer", methods=["POST"])
     @login_required
-    def remove_juz(member_id):
+    def remove_juz(assignment_id):
         manager_required()
-        membre = get_member_or_404(member_id)
-        cycle = cycle_service.get_or_create_current_cycle(current_user.organization, current_user.id)
-        if cycle:
-            assignment = get_assignment_for_member(cycle.id, member_id)
-            if assignment:
-                juz = assignment.hizb_label
-                Confirmation.query.filter_by(assignment_id=assignment.id).delete()
-                StatusSignal.query.filter_by(assignment_id=assignment.id).delete()
-                db.session.delete(assignment)
-                cycle_service.log_action(current_user.id, "retrait_juz",
-                                          f"{juz} retiré à {membre.full_name} (cycle #{cycle.id}), "
-                                          f"redevenu disponible.")
-                db.session.commit()
-                flash("جزء retiré, il est de nouveau disponible pour un autre membre.", "success")
-            else:
-                flash("Ce membre n'avait pas de جزء attribué.", "info")
-        return redirect(url_for("member_detail", member_id=member_id))
+        assignment = Assignment.query.get_or_404(assignment_id)
+        membre = get_member_or_404(assignment.member_id)  # verifie aussi l'isolation amicale
+        remove_assignment(assignment, current_user.id)
+        flash("جزء retiré, il est de nouveau disponible pour un autre membre.", "success")
+        return redirect(url_for("member_detail", member_id=membre.id))
 
     @app.route("/gerant/membres/<int:member_id>/modifier", methods=["GET", "POST"])
     @login_required
@@ -721,8 +793,8 @@ def create_app():
             statut_m = statistics_service.get_member_status(cycle, m) if cycle else "n/a"
             if statut != "tous" and statut_m != statut:
                 continue
-            assignment = get_assignment_for_member(cycle.id, m.id) if cycle else None
-            membres_avec_statut.append({"membre": m, "statut": statut_m, "assignment": assignment})
+            assignments = get_assignments_for_member(cycle.id, m.id) if cycle else []
+            membres_avec_statut.append({"membre": m, "statut": statut_m, "assignments": assignments})
 
         return render_template(
             "members.html", config=Config, membres=membres_avec_statut,
@@ -768,17 +840,13 @@ def create_app():
         flash(f"{membre.full_name} {'réactivé' if membre.actif else 'désactivé'}.", "success")
         return redirect(url_for("manager_members"))
 
-    @app.route("/gerant/rappel/<int:member_id>", methods=["POST"])
+    @app.route("/gerant/rappel/<int:assignment_id>", methods=["POST"])
     @login_required
-    def send_reminder(member_id):
+    def send_reminder(assignment_id):
         manager_required()
-        cycle = cycle_service.get_or_create_current_cycle(current_user.organization, current_user.id)
-        membre = get_member_or_404(member_id)
-        if not cycle:
-            abort(404)
-        assignment = get_assignment_for_member(cycle.id, member_id)
-        if not assignment:
-            abort(404)
+        assignment = Assignment.query.get_or_404(assignment_id)
+        membre = get_member_or_404(assignment.member_id)  # verifie aussi l'isolation amicale
+        cycle = Cycle.query.get(assignment.cycle_id)
         message_modifie = request.form.get("message", "").strip()
         message = message_modifie or reminder_service.build_whatsapp_message(membre, assignment, cycle)
         lien = reminder_service.build_whatsapp_link(membre, message)
@@ -797,9 +865,36 @@ def create_app():
                 apercus[item["assignment"].id] = reminder_service.build_whatsapp_message(
                     item["membre"], item["assignment"], cycle
                 )
+        message_groupe = (
+            reminder_service.build_group_message(concernes, cycle) if (cycle and concernes) else ""
+        )
         return render_template(
             "relances.html", config=Config, cycle=cycle, concernes=concernes, apercus=apercus,
+            message_groupe=message_groupe,
         )
+
+    @app.route("/gerant/rappel-groupe", methods=["POST"])
+    @login_required
+    def send_group_reminder():
+        manager_required()
+        cycle = cycle_service.get_or_create_current_cycle(current_user.organization, current_user.id)
+        if not cycle:
+            abort(404)
+        concernes = statistics_service.get_attention_list(cycle)
+        if not concernes:
+            flash("Personne à relancer pour le moment.", "info")
+            return redirect(url_for("manager_relances"))
+
+        message = request.form.get("message", "").strip() or reminder_service.build_group_message(
+            concernes, cycle
+        )
+        # Un rappel est enregistre une seule fois par membre concerne.
+        deja = set()
+        for item in concernes:
+            if item["membre"].id not in deja:
+                deja.add(item["membre"].id)
+                reminder_service.record_reminder(cycle, item["membre"], current_user.id)
+        return redirect(reminder_service.build_group_link(message))
 
     @app.route("/gerant/historique")
     @login_required
