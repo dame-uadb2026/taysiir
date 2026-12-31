@@ -83,3 +83,27 @@ def record_reminder(cycle: Cycle, member: Member, acteur_id):
 
 def member_has_been_reminded(cycle_id, member_id) -> bool:
     return Reminder.query.filter_by(cycle_id=cycle_id, member_id=member_id).count() > 0
+
+
+def build_group_message(concernes, cycle: Cycle) -> str:
+    """Un seul message de rappel pour le groupe, listant (par nom, sans
+    numero de telephone) les جزء pas encore termines, avec le lien direct
+    vers l'application."""
+    lignes = [
+        f"• {item['membre'].prenom} {item['membre'].nom} — {item['assignment'].hizb_label}"
+        for item in concernes
+    ]
+    return (
+        "Salam 🌸\n\n"
+        "Petit rappel pour la lecture de cette semaine. "
+        "Voici les جزء pas encore confirmés :\n\n"
+        + "\n".join(lignes)
+        + "\n\nClique ici pour confirmer dès que tu as terminé : "
+        + url_for("member_dashboard", _external=True)
+        + "\n\nQu'Allah accepte 🤲"
+    )
+
+
+def build_group_link(message: str) -> str:
+    """Ouvre WhatsApp avec le message pret ; le gerant choisit le groupe."""
+    return f"https://wa.me/?text={quote(message)}"
