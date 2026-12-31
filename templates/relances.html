@@ -18,6 +18,21 @@
     </p>
   </div>
 
+  <div class="card">
+    <h3 style="margin-top:0;">Relancer tout le monde en un clic</h3>
+    <form method="POST" action="{{ url_for('send_group_reminder') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <div class="form-group">
+        <label>Message pour le groupe (modifiable avant envoi)</label>
+        <textarea name="message" rows="9" style="width:100%; padding:10px; border-radius:8px; border:1px solid var(--color-border); font-family:inherit;">{{ message_groupe }}</textarea>
+      </div>
+      <button type="submit" class="btn whatsapp">Rappeler toutes les personnes qui n'ont pas terminé</button>
+      <p style="color: var(--color-muted); font-size: 0.8rem; margin-top:8px;">
+        WhatsApp s'ouvre avec ce message prêt : choisis simplement ton groupe et envoie.
+      </p>
+    </form>
+  </div>
+
   {% for item in concernes %}
   <div class="card">
     <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:10px;">
