@@ -6,7 +6,7 @@ from flask import (Flask, Response, abort, flash, redirect, render_template,
                     request, url_for)
 from flask_login import (LoginManager, current_user, login_required, login_user,
                           logout_user)
-from flask_wtf import CSRFProtect
+from flask_wtf import CSRFProtecta
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from config import Config
@@ -790,16 +790,49 @@ def create_app():
     def manager_relances():
         manager_required()
         cycle = cycle_service.get_or_create_current_cycle(current_user.organization, current_user.id)
-        concernes = statistics_service.get_attention_list(cycle) if cycle else []
+        concernes =
+      statistics_service.get_attention_list(cycle) if cycle else []
         apercus = {}
-        if cycle:
-            for item in concernes:
-                apercus[item["assignment"].id] = reminder_service.build_whatsapp_message(
-                    item["membre"], item["assignment"], cycle
-                )
-        return render_template(
-            "relances.html", config=Config, cycle=cycle, concernes=concernes, apercus=apercus,
+   if cycle:
+     for item in concernes:
+        apercus[item["assignment"].id] = 
+   reminder_service.build_whatsapp_message(
+   item["membre"], item["assignment"], cycle
         )
+
+message_groupe = (
+    reminder_service.build_group_message(concernes, cycle)
+    if (cycle and concernes)
+    else ""
+)
+return render_template(
+    "relances.html", config=Config,
+  cycle=cycle, concernes=concernes, apercus=apercus,
+    message_groupe=message_groupe,
+)
+
+@app.route("/gerant/rappel-groupe", methods=["POST"])
+@login_required
+def send_group_reminder():
+    manager_required()
+    cycle = cycle_service.get_or_create_current_cycle(current_user.organization, current_user.id)
+    if not cycle:
+        abort(404)
+    concernes = statistics_service.get_attention_list(cycle)
+    if not concernes:
+        flash("Personne à relancer pour le moment.", "info")
+        return redirect(url_for("manager_relances"))
+
+    message = request.form.get("message", "").strip() or reminder_service.build_group_message(
+        concernes, cycle
+    )
+    # Un rappel est enregistre une seule fois par membre concerne.
+    deja = set()
+    for item in concernes:
+        if item["membre"].id not in deja:
+            deja.add(item["membre"].id)
+            reminder_service.record_reminder(cycle, item["membre"], current_user.id)
+    return redirect(reminder_service.build_group_link(message))
 
     @app.route("/gerant/historique")
     @login_required
