@@ -4,6 +4,11 @@
 
 <h2>📖 {{ current_user.organization.nom }}</h2>
 
+<div class="kamil-display">
+  <div class="kamil-title">📖 Nombre Kamil récités</div>
+  <div class="kamil-number">{{ kamil_count }}</div>
+</div>
+
 {% if not cycle %}
   <div class="card">
     <p>Aucun cycle actif pour le moment.</p>
